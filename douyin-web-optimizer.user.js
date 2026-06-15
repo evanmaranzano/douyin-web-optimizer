@@ -67,6 +67,7 @@
     initialized: false,
     routeWatcherStarted: false,
     routeScheduleCheck: null,
+    routeChangeTimeout: null,
     timers: [],
     originalPushState: null,
     originalReplaceState: null,
@@ -157,6 +158,18 @@
     "恭喜主播成功点亮了",
   ];
 
+  // 日志样式常量，避免重复创建
+  const STYLE_MAP = {
+    red: "color:#dc2626;font-weight:bold",
+    green: "color:#16a34a;font-weight:bold",
+    yellow: "color:#ca8a04;font-weight:bold",
+    blue: "color:#2563eb;font-weight:bold",
+    magenta: "color:#c026d3;font-weight:bold",
+    cyan: "color:#0891b2;font-weight:bold",
+    white: "color:#4b5563",
+    gray: "color:#6b7280",
+  };
+
   start();
 
   function start() {
@@ -220,20 +233,9 @@
   function log(color, ...args) {
     if (!state.config.log) return;
 
-    const styleMap = {
-      red: "color:#dc2626;font-weight:bold",
-      green: "color:#16a34a;font-weight:bold",
-      yellow: "color:#ca8a04;font-weight:bold",
-      blue: "color:#2563eb;font-weight:bold",
-      magenta: "color:#c026d3;font-weight:bold",
-      cyan: "color:#0891b2;font-weight:bold",
-      white: "color:#4b5563",
-      gray: "color:#6b7280",
-    };
-
     console.log(
       "%c[Douyin Optimizer]",
-      styleMap[color] || styleMap.gray,
+      STYLE_MAP[color] || STYLE_MAP.gray,
       ...args,
     );
   }
@@ -401,44 +403,91 @@
     log("red", "直播间底部送礼物 / 支付栏：隐藏");
   }
 
+  const PAYMENT_KEYWORDS = ["送礼物", "礼物", "抖币", "充值", "粉丝团"];
+
+  // 支付栏扫描范围（不再扫描 body，避免全量 DOM 遍历引发 forced layout）
+  const PAYMENT_ROOT_SELECTORS = [
+    "#_douyin_live_scroll_container_",
+    'div[data-e2e="living-container"]',
+  ];
+
   function hidePaymentFallback() {
     if (!state.config.hidePayment || !isLivePage()) return;
 
+    // 精确选择器直接隐藏（性能开销小）
     qsa(SELECTORS.paymentAreas).forEach((node) => {
       node.style.setProperty("display", "none", "important");
     });
 
-    const liveRoots = [
-      "#_douyin_live_scroll_container_",
-      'div[data-e2e="living-container"]',
-      "body",
-    ];
-
-    const keywords = ["送礼物", "礼物", "抖币", "充值", "粉丝团"];
-
-    liveRoots.forEach((rootSelector) => {
+    // 只对已知容器做一次扫描 + 启动 MutationObserver 监听后续新增
+    PAYMENT_ROOT_SELECTORS.forEach((rootSelector) => {
       const root = qs(rootSelector);
       if (!root) return;
 
-      qsa("div", root).forEach((node) => {
-        const text = textOf(node);
-        if (!text) return;
+      // 首次扫描：仅对直接子节点做关键字匹配
+      scanPaymentNodes(root);
 
-        if (!keywords.some((keyword) => text.includes(keyword))) return;
+      // 启动 observer 监听子树新增节点
+      startPaymentObserver(root);
+    });
+  }
 
-        const rect = node.getBoundingClientRect();
+  function scanPaymentNodes(root) {
+    qsa("div", root).forEach((node) => {
+      tryHidePaymentBar(node);
+    });
+  }
 
-        const nearBottom =
-          rect.bottom > window.innerHeight - 220 &&
-          rect.top > window.innerHeight - 280;
+  function tryHidePaymentBar(node) {
+    if (!node || node.dataset.dyPaymentChecked === "1") return;
 
-        const looksLikeBottomBar =
-          rect.width > 240 && rect.height > 24 && rect.height < 180;
+    const text = textOf(node);
+    if (!text) return;
 
-        if (nearBottom && looksLikeBottomBar) {
-          node.style.setProperty("display", "none", "important");
-        }
+    if (!PAYMENT_KEYWORDS.some((keyword) => text.includes(keyword))) return;
+
+    node.dataset.dyPaymentChecked = "1";
+
+    const rect = node.getBoundingClientRect();
+
+    const nearBottom =
+      rect.bottom > window.innerHeight - 220 &&
+      rect.top > window.innerHeight - 280;
+
+    const looksLikeBottomBar =
+      rect.width > 240 && rect.height > 24 && rect.height < 180;
+
+    if (nearBottom && looksLikeBottomBar) {
+      node.style.setProperty("display", "none", "important");
+    }
+  }
+
+  function startPaymentObserver(root) {
+    // 每个 root 只挂一个 observer，避免重复
+    if (root._dyPaymentObserver) return;
+
+    const observer = new MutationObserver((mutations) => {
+      mutations.forEach((mutation) => {
+        mutation.addedNodes.forEach((node) => {
+          if (node.nodeType !== Node.ELEMENT_NODE) return;
+          // 直接检测新增节点本身 + 其子节点
+          tryHidePaymentBar(node);
+          qsa("div", node).forEach(tryHidePaymentBar);
+        });
       });
+    });
+
+    observer.observe(root, { childList: true, subtree: true });
+    root._dyPaymentObserver = observer;
+  }
+
+  function stopPaymentObservers() {
+    PAYMENT_ROOT_SELECTORS.forEach((rootSelector) => {
+      const root = qs(rootSelector);
+      if (!root || !root._dyPaymentObserver) return;
+
+      root._dyPaymentObserver.disconnect();
+      delete root._dyPaymentObserver;
     });
   }
 
@@ -579,13 +628,13 @@
     };
 
     history.pushState = function patchedPushState(...args) {
-      const result = state.originalPushState.apply(this, args);
+      const result = state.originalPushState.apply(history, args);
       state.routeScheduleCheck();
       return result;
     };
 
     history.replaceState = function patchedReplaceState(...args) {
-      const result = state.originalReplaceState.apply(this, args);
+      const result = state.originalReplaceState.apply(history, args);
       state.routeScheduleCheck();
       return result;
     };
@@ -616,7 +665,12 @@
 
     state.currentUrl = location.href;
 
-    setTimeout(() => {
+    if (state.routeChangeTimeout) {
+      clearTimeout(state.routeChangeTimeout);
+    }
+
+    state.routeChangeTimeout = setTimeout(() => {
+      state.routeChangeTimeout = null;
       cleanupModules();
       initializeScript();
     }, 800);
@@ -641,6 +695,11 @@
 
       const paymentHideTimer = setTimer(
         () => {
+          if (!state.initialized) {
+            clearTimer(paymentHideTimer);
+            return;
+          }
+
           paymentHideAttempts += 1;
           applyPaymentStyle();
 
@@ -675,6 +734,13 @@
   function cleanupModules() {
     clearAllTimers();
 
+    if (state.routeChangeTimeout) {
+      clearTimeout(state.routeChangeTimeout);
+      state.routeChangeTimeout = null;
+    }
+
+    stopPaymentObservers();
+
     removeStyle("dy-opt-live-style");
     removeStyle("dy-opt-payhide-style");
 
@@ -708,11 +774,22 @@
    *****************************************************************/
 
   function preparePreferredLiveIds() {
-    const defaultPrimary = ["", "", "", "", "", "", "", ""];
-    const defaultSecondary = ["", "", "", "", "", "", "", ""];
+    const defaultPrimary = [];
+    const defaultSecondary = [];
 
-    const savedPrimary = GM_getValue("zz", []);
-    const savedSecondary = GM_getValue("zzb", []);
+    // 旧 key 迁移（第一次运行）
+    const oldPrimary = GM_getValue("zz", []);
+    const oldSecondary = GM_getValue("zzb", []);
+    if (oldPrimary.length || oldSecondary.length) {
+      GM_setValue("douyin_opt_preferred_live_ids", oldPrimary);
+      GM_setValue("douyin_opt_secondary_live_ids", oldSecondary);
+      GM_setValue("zz", null); // 清理旧 key
+      GM_setValue("zzb", null);
+    }
+
+    // 读取新 key
+    const savedPrimary = GM_getValue("douyin_opt_preferred_live_ids", []);
+    const savedSecondary = GM_getValue("douyin_opt_secondary_live_ids", []);
 
     let primary = normalizeKeywordList(savedPrimary);
     let secondary = normalizeKeywordList(savedSecondary);
@@ -724,8 +801,8 @@
 
     secondary = secondary.filter((item) => !primary.includes(item));
 
-    GM_setValue("zz", primary);
-    GM_setValue("zzb", secondary);
+    GM_setValue("douyin_opt_preferred_live_ids", primary);
+    GM_setValue("douyin_opt_secondary_live_ids", secondary);
 
     state.preferredLiveIds = primary;
     state.secondaryLiveIds = secondary;
@@ -1091,8 +1168,7 @@
     qsa(SELECTORS.continuePlayButton).forEach((button) => {
       if (!textOf(button).includes("继续播放")) return;
 
-      console.log("点击继续播放 ", textOf(button), currentTime);
-      console.log(button);
+      log("green", "点击继续播放 ", textOf(button), currentTime);
 
       button.click();
       state.lastClickAt = now;
@@ -1109,12 +1185,7 @@
 
     panels.forEach((panel) => {
       if (textOf(panel).includes("登录即可抢红包")) {
-        console.log(
-          "未登录，暂停红包 / 福袋自动操作 ",
-          textOf(panel),
-          currentTime,
-        );
-        console.log(panel);
+        log("yellow", "未登录，暂停红包 / 福袋自动操作 ", currentTime);
         state.isLogged = false;
       } else {
         state.isLogged = true;
@@ -1142,9 +1213,9 @@
         const waitSeconds = parseChineseCountdownSeconds(content);
 
         if (waitSeconds > 0) {
-          console.log("红包等待 ", waitSeconds, " 秒", currentTime);
+          log("blue", "红包等待 ", waitSeconds, " 秒", currentTime);
           state.redWaitUntil = now + waitSeconds * 1000 - 1000;
-          console.log("至", timestampToDatetime(state.redWaitUntil));
+          log("blue", "至", timestampToDatetime(state.redWaitUntil));
           return;
         }
 
@@ -1198,9 +1269,9 @@
 
       const waitSeconds = parseColonCountdownSeconds(content);
       if (waitSeconds > 0) {
-        console.log("福袋等待 ", waitSeconds, " 秒", currentTime);
+        log("blue", "福袋等待 ", waitSeconds, " 秒", currentTime);
         state.luckyWaitUntil = now + waitSeconds * 1000 - 1000;
-        console.log("至", timestampToDatetime(state.luckyWaitUntil));
+        log("blue", "至", timestampToDatetime(state.luckyWaitUntil));
       }
 
       if (content.includes("已参与")) {
@@ -1223,8 +1294,7 @@
 
         qsa('div[role="button"]', dialog).forEach((button) => {
           if (content.includes("一键发评论参与福袋")) {
-            console.log("点击发评论参与福袋 ", content);
-            console.log(button);
+            log("cyan", "点击发评论参与福袋 ", content);
             button.click();
 
             state.lastClickAt = now;
@@ -1237,7 +1307,7 @@
         });
 
         if (canAuto === 0) {
-          console.log("该福袋需要消费，不自动领取");
+          log("yellow", "该福袋需要消费，不自动领取");
         }
 
         return;
@@ -1267,7 +1337,7 @@
         return;
       }
 
-      console.log("该福袋需要新加入粉丝团或提升等级，不自动领取");
+      log("yellow", "该福袋需要新加入粉丝团或提升等级，不自动领取");
     });
 
     return found;
@@ -1279,8 +1349,7 @@
 
       if (content.includes(":") && !content.includes("00:00")) {
         if (now - state.luckyWaitUntil > 0 && now - state.lastClickAt > 60000) {
-          console.log("点击福袋 ", content, currentTime);
-          console.log(item);
+          log("cyan", "点击福袋 ", content, currentTime);
 
           item.click();
           state.lastClickAt = now;
@@ -1290,8 +1359,7 @@
       }
 
       if (content.length === 0) {
-        console.log("点击红包 ", content, currentTime);
-        console.log(item);
+        log("cyan", "点击红包 ", content, currentTime);
 
         item.click();
         state.lastClickAt = now;
@@ -1309,8 +1377,7 @@
 
     button.click();
 
-    console.log(reason, content, currentTime);
-    console.log(button);
+    log("cyan", reason, content, currentTime);
 
     return true;
   }

@@ -1344,7 +1344,21 @@
   }
 
   function handleShortTouchEntry(now, currentTime) {
-    qsa(SELECTORS.shortTouchItems).forEach((item) => {
+    // 抖音改版常改 ShortTouchLayout 内部层级，原 5 层 div 直系路径一旦失配就点不开入口；
+    // 这里在失配时改按倒计时文字兜底定位福袋入口块，点击内部元素靠冒泡触发，重复匹配由下方 lastClickAt 60s 节流兜住只点一次
+    let items = qsa(SELECTORS.shortTouchItems);
+
+    if (!items.length) {
+      const root = qs("#ShortTouchLayout");
+      if (root) {
+        items = qsa("div", root).filter((el) => {
+          const c = textOf(el);
+          return /\d{1,2}:\d{2}/.test(c) && !c.includes("00:00");
+        });
+      }
+    }
+
+    items.forEach((item) => {
       const content = textOf(item);
 
       if (content.includes(":") && !content.includes("00:00")) {

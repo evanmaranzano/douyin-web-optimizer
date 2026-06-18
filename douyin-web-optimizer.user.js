@@ -59,6 +59,9 @@
     autoQuality: true,
     liveSort: true,
     log: true,
+    redPacketRetry: 3, // 红包点击重试次数
+    redPacketSensitivity: "medium", // 红包识别敏感度: low, medium, high
+    redPacketDebug: false, // 红包调试日志
   };
 
   const state = {
@@ -84,6 +87,12 @@
     lastClickAt: 0,
     preferredLiveIds: [],
     secondaryLiveIds: [],
+    redPacketStats: {
+      attempts: 0,
+      successes: 0,
+      lastAttemptAt: 0,
+    },
+    qualitySettled: false,
   };
 
   const SELECTORS = {
@@ -92,7 +101,6 @@
       "div.aqK_4_5U",
       'div[data-e2e="bottom-layout"]',
       'div[data-e2e="live-bottom-layout"]',
-      "div.webcast-chatroom___input-container",
       '#_douyin_live_scroll_container_ div[class*="BottomLayout"]',
       '#_douyin_live_scroll_container_ div[class*="bottomLayout"]',
       'div[data-e2e="living-container"] div[class*="BottomLayout"]',
@@ -123,11 +131,15 @@
       '#_douyin_live_scroll_container_ xg-controls div[data-e2e="quality"]',
     liveQualityOptions:
       '#_douyin_live_scroll_container_ xg-controls div[data-e2e="quality-selector"] > div',
+    liveQualityButton:
+      '#_douyin_live_scroll_container_ xg-controls div[data-e2e="quality"]',
 
     videoQualityCurrent:
       "xg-controls xg-icon.xgplayer-playclarity-setting > div > div.btn",
     videoQualityOptions:
       "xg-controls xg-icon.xgplayer-playclarity-setting > div > div.virtual > div",
+    videoQualityButton:
+      "xg-controls xg-icon.xgplayer-playclarity-setting > div > div.btn",
 
     continuePlayButton:
       "body > div > div > div > div.elw1KV8O > div.JL05k7eS.OG51D9OO",
@@ -156,6 +168,24 @@
     "推荐直播给",
     "成功冠名了",
     "恭喜主播成功点亮了",
+  ];
+
+  // 画质优先级：数值越高优先级越高
+  // 直播：原画 > 蓝光 > 超清 > 高清 > 标清
+  // 视频：超清2K > 高清1080P > 高清720P > 标清540P
+  const QUALITY_PRIORITY = [
+    { keyword: "原画", score: 100 },
+    { keyword: "蓝光", score: 90 },
+    { keyword: "2K", score: 85 },
+    { keyword: "超清", score: 80 },
+    { keyword: "1080", score: 75 },
+    { keyword: "高清", score: 60 },
+    { keyword: "720", score: 55 },
+    { keyword: "标清", score: 40 },
+    { keyword: "540", score: 35 },
+    { keyword: "流畅", score: 20 },
+    { keyword: "360", score: 15 },
+    { keyword: "自动", score: 0 },
   ];
 
   // 日志样式常量，避免重复创建
@@ -232,6 +262,9 @@
 
   function log(color, ...args) {
     if (!state.config.log) return;
+
+    // 红包调试日志控制
+    if (color === "magenta" && !state.config.redPacketDebug) return;
 
     console.log(
       "%c[Douyin Optimizer]",
@@ -331,7 +364,7 @@
   function loadConfig() {
     const saved = GM_getValue(CONFIG_KEY, {});
 
-    return {
+    const config = {
       ...DEFAULT_CONFIG,
       ...(saved && typeof saved === "object" ? saved : {}),
 
@@ -342,6 +375,17 @@
           ? saved.hidePayment
           : true,
     };
+
+    // 验证配置值
+    if (typeof config.redPacketRetry !== "number" || config.redPacketRetry < 1 || config.redPacketRetry > 10) {
+      config.redPacketRetry = DEFAULT_CONFIG.redPacketRetry;
+    }
+
+    if (!["low", "medium", "high"].includes(config.redPacketSensitivity)) {
+      config.redPacketSensitivity = DEFAULT_CONFIG.redPacketSensitivity;
+    }
+
+    return config;
   }
 
   function saveConfig() {
@@ -534,6 +578,54 @@
       log(
         enabled ? "green" : "yellow",
         enabled ? "自动福袋/红包：开启" : "自动福袋/红包：关闭",
+      );
+    }
+
+    // Numpad8: 切换红包识别敏感度
+    if (event.code === "Numpad8") {
+      event.preventDefault();
+      const sensitivityLevels = ["low", "medium", "high"];
+      const currentIndex = sensitivityLevels.indexOf(state.config.redPacketSensitivity);
+      const nextIndex = (currentIndex + 1) % sensitivityLevels.length;
+      const newSensitivity = sensitivityLevels[nextIndex];
+      
+      setConfig("redPacketSensitivity", newSensitivity);
+      log(
+        "magenta",
+        `红包识别敏感度：${newSensitivity}`,
+      );
+    }
+
+    // Numpad7: 切换红包调试日志
+    if (event.code === "Numpad7") {
+      event.preventDefault();
+      const debugEnabled = toggleConfig("redPacketDebug");
+      log(
+        debugEnabled ? "magenta" : "gray",
+        debugEnabled ? "红包调试日志：开启" : "红包调试日志：关闭",
+      );
+    }
+
+    // Numpad6: 显示红包点击统计
+    if (event.code === "Numpad6") {
+      event.preventDefault();
+      const stats = state.redPacketStats;
+      const successRate = stats.attempts > 0 ? (stats.successes / stats.attempts * 100).toFixed(1) : "0.0";
+      log(
+        "blue",
+        `红包点击统计：${stats.attempts}次尝试，${stats.successes}次成功，成功率${successRate}%`,
+      );
+    }
+
+    // Numpad5: 重置红包配置
+    if (event.code === "Numpad5") {
+      event.preventDefault();
+      setConfig("redPacketRetry", DEFAULT_CONFIG.redPacketRetry);
+      setConfig("redPacketSensitivity", DEFAULT_CONFIG.redPacketSensitivity);
+      setConfig("redPacketDebug", DEFAULT_CONFIG.redPacketDebug);
+      log(
+        "green",
+        "红包配置已重置为默认值",
       );
     }
   }
@@ -754,7 +846,11 @@
     state.isLogged = true;
     state.redWaitUntil = 0;
     state.luckyWaitUntil = 0;
-    state.lastClickAt = 0;
+    state.qualitySettled = false;
+    // lastClickAt 不重置：跨路由保持节流，防止刷新后重复点击入口
+
+    // 重置红包统计（可选，保留跨页面统计）
+    // state.redPacketStats = { attempts: 0, successes: 0, lastAttemptAt: 0 };
 
     document.removeEventListener("keydown", handleKeydown, false);
     installHotkey();
@@ -1070,8 +1166,9 @@
    *****************************************************************/
 
   function setupAutoQuality() {
+    state.qualitySettled = false;
     let attempts = 0;
-    const maxAttempts = 40;
+    const maxAttempts = 60;
 
     const timer = setTimer(
       () => {
@@ -1081,13 +1178,19 @@
           ? trySelectBestQuality(
               SELECTORS.liveQualityCurrent,
               SELECTORS.liveQualityOptions,
+              SELECTORS.liveQualityButton,
             )
           : trySelectBestQuality(
               SELECTORS.videoQualityCurrent,
               SELECTORS.videoQualityOptions,
+              SELECTORS.videoQualityButton,
             );
 
-        if (done || attempts >= maxAttempts) {
+        if (done) {
+          state.qualitySettled = true;
+          clearTimer(timer);
+        } else if (attempts >= maxAttempts) {
+          log("yellow", "自动清晰度：超过最大尝试次数，停止");
           clearTimer(timer);
         }
       },
@@ -1098,7 +1201,36 @@
     log("blue", "启动自动清晰度定时器：", timer);
   }
 
-  function trySelectBestQuality(currentSelector, optionSelector) {
+  function getQualityScore(text) {
+    const lower = text.toLowerCase();
+    for (const item of QUALITY_PRIORITY) {
+      if (lower.includes(item.keyword.toLowerCase())) {
+        return item.score;
+      }
+    }
+    return -1;
+  }
+
+  function isQualityLocked(text) {
+    return (
+      text.includes("登录即享") ||
+      text.includes("开通") ||
+      text.includes("付费") ||
+      text.includes("VIP") ||
+      text.includes("会员")
+    );
+  }
+
+  function trySelectBestQuality(currentSelector, optionSelector, buttonSelector) {
+    // 先尝试点击画质按钮打开菜单（部分场景需要手动展开）
+    const button = qs(buttonSelector);
+    const optionsContainer = qs(optionSelector);
+
+    if (!optionsContainer && button) {
+      button.click();
+      return false;
+    }
+
     const current = textOf(qs(currentSelector));
     const options = qsa(optionSelector)
       .map((node) => ({
@@ -1109,29 +1241,26 @@
 
     if (!options.length) return false;
 
-    const usable = options.filter((item) => {
-      if (
-        item.text.includes("登录即享") &&
-        !item.text.includes("高清") &&
-        !item.text.includes("清晰")
-      ) {
-        return false;
-      }
-
-      return true;
-    });
+    const usable = options
+      .filter((item) => !isQualityLocked(item.text))
+      .map((item) => ({
+        ...item,
+        score: getQualityScore(item.text),
+      }))
+      .sort((a, b) => b.score - a.score);
 
     if (!usable.length) return false;
 
     const best = usable[0];
 
-    log("white", "当前清晰度 ", current || "未知", " 可选目标 ", best.text);
+    log("white", "当前清晰度 ", current || "未知", " 最高可选 ", best.text);
 
     if (current && best.text.includes(current)) {
       return true;
     }
 
     best.node.click();
+    log("green", "已切换到最高画质：", best.text);
     return true;
   }
 
@@ -1150,6 +1279,9 @@
     const now = Date.now();
     const currentTime = new Date(now).toLocaleString();
 
+    // 性能监控
+    const startTime = performance.now();
+
     handleContinuePlay(now, currentTime);
     handleLoginPanel(currentTime);
 
@@ -1159,8 +1291,17 @@
 
     const foundLuckyDialog = handleLuckyDialog(now, currentTime);
 
-    if (!foundLuckyDialog) {
+    // 红包弹窗已打开则跳过入口点击，避免无意义重复
+    const redPacketDialogOpen = Boolean(qs(SELECTORS.redPacketDialog));
+
+    if (!foundLuckyDialog && !redPacketDialogOpen) {
       handleShortTouchEntry(now, currentTime);
+    }
+
+    // 性能监控：记录执行时间
+    const executionTime = performance.now() - startTime;
+    if (executionTime > 100) { // 如果执行时间超过100ms，记录警告
+      log("yellow", `autoLuckyTick执行时间过长：${executionTime.toFixed(2)}ms`);
     }
   }
 
@@ -1358,13 +1499,26 @@
       }
     }
 
-    items.forEach((item) => {
+    // 增加红包特征识别：查找包含红包相关特征的元素
+    // 限制扫描频率，避免性能问题
+    const shouldScanRedPackets = now - state.redPacketStats.lastAttemptAt > 5000; // 5秒内不重复扫描
+    const redPacketItems = shouldScanRedPackets ? findRedPacketItems() : [];
+
+    // 合并福袋和红包入口
+    const allItems = [...items, ...redPacketItems];
+
+    allItems.forEach((item) => {
+      // 跳过已处理的入口
+      if (item.dataset.dyProcessed === "1") return;
+
       const content = textOf(item);
 
+      // 福袋入口：包含倒计时格式
       if (content.includes(":") && !content.includes("00:00")) {
         if (now - state.luckyWaitUntil > 0 && now - state.lastClickAt > 60000) {
           log("cyan", "点击福袋 ", content, currentTime);
 
+          item.dataset.dyProcessed = "1";
           item.click();
           state.lastClickAt = now;
         }
@@ -1372,13 +1526,193 @@
         return;
       }
 
-      if (content.length === 0) {
-        log("cyan", "点击红包 ", content, currentTime);
+      // 红包入口识别：多种特征判断
+      if (isRedPacketEntry(item, content)) {
+        if (now - state.lastClickAt < 60000) return;
 
-        item.click();
+        // 增加重试机制，使用配置的重试次数
+        const maxRetries = state.config.redPacketRetry || 3;
+        item.dataset.dyProcessed = "1";
+        clickWithRetry(item, "红包入口", maxRetries, currentTime);
         state.lastClickAt = now;
       }
     });
+  }
+
+  // 查找红包相关特征的元素
+  function findRedPacketItems() {
+    const root = qs("#ShortTouchLayout");
+    if (!root) return [];
+
+    const candidates = [];
+    const debug = state.config.redPacketDebug;
+
+    // 方法1：查找包含红包图标的元素（通常有特定的类名或属性）
+    qsa("div", root).forEach((el) => {
+      const html = el.outerHTML || "";
+      const classes = el.className || "";
+
+      // 红包常见特征
+      const hasRedPacketFeature =
+        classes.includes("red") ||
+        classes.includes("packet") ||
+        classes.includes("hongbao") ||
+        html.includes("redpacket") ||
+        html.includes("hongbao") ||
+        el.querySelector('img[src*="red"]') ||
+        el.querySelector('img[src*="packet"]');
+
+      if (hasRedPacketFeature) {
+        candidates.push(el);
+        if (debug) {
+          log("magenta", "发现红包特征元素（方法1）", el);
+        }
+      }
+    });
+
+    // 方法2：查找位置特征（通常在屏幕右下角）
+    qsa("div", root).forEach((el) => {
+      const rect = el.getBoundingClientRect();
+      const isInCorner =
+        rect.right > window.innerWidth - 200 &&
+        rect.bottom > window.innerHeight - 200;
+
+      if (isInCorner && !candidates.includes(el)) {
+        // 检查是否有点击交互特征
+        const hasClickHandler =
+          el.onclick ||
+          el.getAttribute("onclick") ||
+          el.dataset.click ||
+          el.style.cursor === "pointer";
+
+        if (hasClickHandler) {
+          candidates.push(el);
+          if (debug) {
+            log("magenta", "发现红包特征元素（方法2）", el);
+          }
+        }
+      }
+    });
+
+    if (debug) {
+      log("magenta", `红包特征元素查找完成，共${candidates.length}个候选`);
+    }
+
+    return candidates;
+  }
+
+  // 判断是否是红包入口
+  function isRedPacketEntry(element, content) {
+    const sensitivity = state.config.redPacketSensitivity || "medium";
+
+    // 特征1：内容为空（原有逻辑）
+    if (content.length === 0) {
+      return true;
+    }
+
+    // 特征2：包含红包相关文字
+    const redPacketKeywords = ["红包", "red", "packet", "hongbao"];
+    if (redPacketKeywords.some((keyword) => content.toLowerCase().includes(keyword))) {
+      return true;
+    }
+
+    // 高敏感度模式下，检查更多特征
+    if (sensitivity === "high") {
+      // 特征3：元素属性包含红包标识
+      const attrs = element.attributes || {};
+      for (let i = 0; i < attrs.length; i++) {
+        const attrValue = attrs[i].value || "";
+        if (redPacketKeywords.some((keyword) => attrValue.toLowerCase().includes(keyword))) {
+          return true;
+        }
+      }
+
+      // 特征4：子元素包含红包图标
+      const hasRedIcon =
+        element.querySelector('img[src*="red"]') ||
+        element.querySelector('img[src*="packet"]') ||
+        element.querySelector('svg[class*="red"]') ||
+        element.querySelector('div[class*="red"]');
+
+      if (hasRedIcon) {
+        return true;
+      }
+    }
+
+    // 中等敏感度模式下，检查部分特征
+    if (sensitivity === "medium") {
+      // 特征3：元素属性包含红包标识
+      const attrs = element.attributes || {};
+      for (let i = 0; i < attrs.length; i++) {
+        const attrValue = attrs[i].value || "";
+        if (redPacketKeywords.some((keyword) => attrValue.toLowerCase().includes(keyword))) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  // 带重试的点击函数（指数退避）
+  function clickWithRetry(element, reason, maxRetries, currentTime) {
+    let retries = 0;
+    const baseDelay = 800; // 基础延迟800ms
+
+    // 更新统计数据
+    state.redPacketStats.attempts++;
+    state.redPacketStats.lastAttemptAt = Date.now();
+
+    const attemptClick = () => {
+      retries++;
+      const delay = baseDelay * Math.pow(1.5, retries - 1); // 指数退避
+      log("cyan", `尝试点击${reason}（第${retries}次）`, currentTime);
+
+      // 模拟更真实的点击行为
+      simulateRealClick(element);
+
+      // 检查是否成功（可以通过检查弹窗是否出现）
+      setTimeout(() => {
+        const redPacketDialog = qs(SELECTORS.redPacketDialog);
+        if (!redPacketDialog && retries < maxRetries) {
+          log("yellow", `${reason}点击可能失败，${Math.round(delay)}ms后重试`, currentTime);
+          setTimeout(attemptClick, delay);
+        } else if (redPacketDialog) {
+          log("green", `${reason}点击成功，弹窗已出现`, currentTime);
+          state.redPacketStats.successes++;
+        } else {
+          log("red", `${reason}点击${maxRetries}次后仍失败`, currentTime);
+        }
+
+        // 每10次尝试输出一次统计
+        if (state.redPacketStats.attempts % 10 === 0) {
+          const successRate = (state.redPacketStats.successes / state.redPacketStats.attempts * 100).toFixed(1);
+          log("blue", `红包点击统计：${state.redPacketStats.attempts}次尝试，${state.redPacketStats.successes}次成功，成功率${successRate}%`);
+        }
+      }, 500);
+    };
+
+    attemptClick();
+  }
+
+  // 模拟真实点击行为
+  function simulateRealClick(element) {
+    if (!element) return;
+
+    // 触发完整的鼠标事件序列
+    const events = ["mousedown", "mouseup", "click"];
+
+    events.forEach((eventType) => {
+      const event = new MouseEvent(eventType, {
+        bubbles: true,
+        cancelable: true,
+        view: window,
+      });
+      element.dispatchEvent(event);
+    });
+
+    // 也尝试直接调用click方法
+    element.click();
   }
 
   function clickLastTinyCloseButton(dialog, reason, content, currentTime) {
